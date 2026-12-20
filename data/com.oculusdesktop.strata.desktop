@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Strata
+GenericName=Snapshots
+Comment=Snapshots of your home folder
+Exec=com.oculusdesktop.strata
+Icon=com.oculusdesktop.strata
+Terminal=false
+Type=Application
+Categories=Utility;
+Keywords=snapshot;restore;recover;deleted;rollback;history;timeshift;
+StartupNotify=true

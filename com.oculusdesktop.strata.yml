@@ -1,0 +1,31 @@
+app-id: com.oculusdesktop.strata
+runtime: com.oculusdesktop.Platform
+runtime-version: '27.0'
+sdk: com.oculusdesktop.Sdk
+command: com.oculusdesktop.strata
+
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Nothing but its own service and its own timers: no files, no system bus, no network, no way onto the host
+  - --talk-name=com.oculusdesktop.Services.com.oculusdesktop.strata.manager
+  - --talk-name=com.oculusdesktop.AppSchedules
+
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - '*.a'
+
+modules:
+  - name: strata
+    buildsystem: meson
+    run-tests: false
+    sources:
+      - type: dir
+        path: .
+        skip:
+          - .flatpak-builder
+          - build
+          - build-flatpak

@@ -1,0 +1,266 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Oculus Desktop
+"""Strata's services. They run as the person, sandboxed by oculus-app-services with no view of their files: everything
+that touches snapshots is asked of the host, which runs strata-helper once polkit agrees.
+
+usage: strata-service manager              serve the app on the session bus (started on demand)
+       strata-service snapshot <schedule>  take the snapshot a timer is due, then drop the old ones
+"""
+import json
+import os
+import pathlib
+import re
+import sys
+
+from gi.repository import Gio, GLib
+
+APP = "com.oculusdesktop.strata"
+NAME = f"com.oculusdesktop.Services.{APP}.manager"
+OBJECT = "/com/oculusdesktop/Strata"
+INTERFACE = "com.oculusdesktop.Strata"
+HOST = "com.oculusdesktop.AppServices"
+HOST_OBJECT = "/com/oculusdesktop/AppServices"
+KEEP = {"hourly": 24, "daily": 7, "weekly": 4, "signin": 5}
+DEFAULT_KEEP = 10
+IDLE_SECONDS = 120
+
+XML = """<node><interface name="com.oculusdesktop.Strata">
+  <method name="GetStatus"><arg type="s" direction="out"/></method>
+  <method name="ListDirectory"><arg type="s" direction="in"/><arg type="s" direction="in"/>
+    <arg type="s" direction="out"/></method>
+  <method name="Browse"><arg type="s" direction="in"/></method>
+  <method name="CreateSnapshot"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
+  <method name="DeleteSnapshot"><arg type="s" direction="in"/></method>
+  <method name="Restore"><arg type="s" direction="in"/><arg type="s" direction="in"/>
+    <arg type="s" direction="out"/></method>
+  <method name="SetRetention"><arg type="s" direction="in"/><arg type="u" direction="in"/></method>
+  <method name="SetComment"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
+  <method name="ScheduleRollback"><arg type="s" direction="in"/></method>
+  <method name="CancelRollback"/>
+  <method name="Restart"/>
+  <signal name="Changed"/>
+</interface></node>"""
+
+
+class Failed(Exception):
+    pass
+
+
+def plain(message):
+    """What a person is shown: without D-Bus's prefix, and a turned down password said as such."""
+    message = re.sub(r"^GDBus\.Error:[^ ]+: ", "", message)
+    return "Not done: this needs your password" if message == "Not authorized" else message
+
+
+class Settings:
+    """Retention, comments and a waiting rollback, in the folder both services share."""
+
+    def __init__(self, directory):
+        self.path = pathlib.Path(directory) / "settings.json"
+
+    def load(self):
+        try:
+            data = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            data = {}
+        data.setdefault("keep", {})
+        data.setdefault("comments", {})
+        data.setdefault("rollback", None)
+        return data
+
+    def save(self, data):
+        partial = self.path.with_suffix(".new")
+        partial.write_text(json.dumps(data))
+        os.replace(partial, self.path)
+
+    def keep(self, schedule):
+        return self.load()["keep"].get(schedule, KEEP.get(schedule, DEFAULT_KEEP))
+
+
+class Host:
+    """Asks oculus-app-services to run one of the actions the policy declares."""
+
+    def __init__(self, bus):
+        self.bus = bus
+
+    def call(self, method, arguments, reply):
+        # A person may be answering a password prompt, so no time limit
+        return self.bus.call_sync(HOST, HOST_OBJECT, HOST, method, arguments, GLib.VariantType(reply),
+                                  Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION, GLib.MAXINT32, None).unpack()
+
+    def run(self, action, **parameters):
+        try:
+            status, output = self.call("RunAction", GLib.Variant("(sa{ss}s)", (action, parameters, "")), "(is)")
+        except GLib.Error as e:
+            raise Failed(plain(e.message))
+        lines = output.strip().splitlines()
+        try:
+            result = json.loads(lines[-1]) if lines else {}
+        except ValueError:
+            raise Failed(output.strip())
+        if status != 0:
+            raise Failed(result.get("error", output.strip()))
+        return result
+
+    def cancel(self, action):
+        return self.call("CancelAction", GLib.Variant("(s)", (action,)), "(b)")[0]
+
+    def is_own_app(self, pid):
+        return self.call("IsOwnApp", GLib.Variant("(u)", (pid,)), "(b)")[0]
+
+
+def take_snapshot(host, settings, schedule):
+    name = host.run("create-auto", schedule=schedule).get("name")
+    host.run("prune-auto", schedule=schedule, keep=str(settings.keep(schedule)))
+    return name
+
+
+class Manager:
+    def __init__(self, host, settings, show=lambda path: None, restart=lambda: None):
+        self.host, self.settings, self.show, self.restart = host, settings, show, restart
+
+    def GetStatus(self):
+        status = self.host.run("list")
+        data = self.settings.load()
+        for snapshot in status["snapshots"]:
+            snapshot["comment"] = data["comments"].get(snapshot["name"], "")
+        status["keep"] = {**KEEP, **data["keep"]}
+        # Once the computer has restarted the rollback has run, leaving a "before" snapshot behind
+        status["rollback"] = data["rollback"] if data.get("boot") == boot_id() else None
+        return json.dumps(status)
+
+    def ListDirectory(self, name, folder):
+        if folder:
+            return json.dumps(self.host.run("ls-folder", name=name, folder=folder)["entries"])
+        return json.dumps(self.host.run("ls", name=name)["entries"])
+
+    def Browse(self, name):
+        self.show(self.host.run("browse", name=name)["path"])
+
+    def CreateSnapshot(self, comment):
+        name = self.host.run("create")["name"]
+        if comment:
+            self.SetComment(name, comment)
+        return name
+
+    def DeleteSnapshot(self, name):
+        self.host.run("delete", name=name)
+        data = self.settings.load()
+        data["comments"].pop(name, None)
+        self.settings.save(data)
+
+    def Restore(self, name, path):
+        return self.host.run("restore", name=name, path=path).get("kept") or ""
+
+    def SetRetention(self, schedule, keep):
+        if not schedule or len(schedule) > 32 or not 1 <= keep <= 1000:
+            raise Failed("Keep between 1 and 1000 snapshots")
+        data = self.settings.load()
+        data["keep"][schedule] = keep
+        self.settings.save(data)
+
+    def SetComment(self, name, comment):
+        data = self.settings.load()
+        if comment:
+            data["comments"][name] = comment[:200]
+        else:
+            data["comments"].pop(name, None)
+        self.settings.save(data)
+
+    def ScheduleRollback(self, name):
+        self.host.run("rollback", name=name)
+        data = self.settings.load()
+        data["rollback"], data["boot"] = name, boot_id()
+        self.settings.save(data)
+
+    def Restart(self):
+        # Only to carry out a rollback that is waiting
+        if self.settings.load()["rollback"] is None:
+            raise Failed("No rollback is waiting")
+        self.restart()
+
+    def CancelRollback(self):
+        self.host.cancel("rollback")
+        data = self.settings.load()
+        data["rollback"] = None
+        self.settings.save(data)
+
+
+def boot_id():
+    return pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+CHANGES = {"CreateSnapshot", "DeleteSnapshot", "SetRetention", "SetComment", "ScheduleRollback", "CancelRollback",
+           "Restore"}
+
+
+def serve(host, settings):
+    session = Gio.bus_get_sync(Gio.BusType.SESSION)
+    loop = GLib.MainLoop()
+
+    def show(path):
+        # Opened in Files; nothing waits for it, and without a file manager the request is simply dropped
+        session.call("org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1",
+                     "ShowFolders", GLib.Variant("(ass)", ([GLib.filename_to_uri(path, None)], "")), None,
+                     Gio.DBusCallFlags.NONE, -1, None, None)
+
+    def restart():
+        # logind asks for a password if other people are signed in
+        host.bus.call_sync("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+                           "Reboot", GLib.Variant("(b)", (True,)), None,
+                           Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION, GLib.MAXINT32, None)
+
+    manager = Manager(host, settings, show, restart)
+    idle = [0]
+
+    def rest():
+        if idle[0]:
+            GLib.source_remove(idle[0])
+        idle[0] = GLib.timeout_add_seconds(IDLE_SECONDS, loop.quit)
+
+    def from_app(sender):
+        pid = session.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                "GetConnectionUnixProcessID", GLib.Variant("(s)", (sender,)),
+                                GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, -1, None).unpack()[0]
+        return host.is_own_app(pid)
+
+    def call(connection, sender, path, interface, method, parameters, invocation):
+        rest()
+        try:
+            if not from_app(sender):
+                invocation.return_dbus_error(f"{INTERFACE}.Error.NotAllowed", "Only Strata may ask this")
+                return
+            result = getattr(manager, method)(*parameters.unpack())
+        except (Failed, GLib.Error) as e:
+            invocation.return_dbus_error(f"{INTERFACE}.Error.Failed", str(e))
+            return
+        invocation.return_value(None if result is None else GLib.Variant("(s)", (result,)))
+        if method in CHANGES:
+            connection.emit_signal(None, OBJECT, INTERFACE, "Changed", None)
+
+    session.register_object(OBJECT, Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0], call)
+    Gio.bus_own_name_on_connection(session, NAME, Gio.BusNameOwnerFlags.NONE, None, lambda *_: loop.quit())
+    rest()
+    loop.run()
+
+
+def main(argv):
+    settings = Settings(os.environ.get("STATE_DIRECTORY", "."))
+    host = Host(Gio.bus_get_sync(Gio.BusType.SYSTEM))
+    if argv[1:] == ["manager"]:
+        serve(host, settings)
+        return 0
+    if len(argv) == 3 and argv[1] == "snapshot":
+        try:
+            take_snapshot(host, settings, argv[2])
+        except Failed as e:
+            print(e, file=sys.stderr)
+            return 1
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

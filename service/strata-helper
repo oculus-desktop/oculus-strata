@@ -1,0 +1,524 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Oculus Desktop
+"""Strata's root actions. Runs on the computer, started only by oculus-app-services after its polkit check.
+
+usage: strata-helper <command> [arguments]
+
+Who it acts for comes from the environment the host sets (OCULUS_CALLER_UID, _USER, _HOME and OCULUS_STORE), never from
+the caller. Snapshots live in the store, a folder only root can open, on the same file system as the home.
+Every command prints one line of JSON. Exit status 1 with {"error": …} when it could not do what was asked.
+"""
+import ctypes
+import datetime
+import json
+import os
+import pwd
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+BTRFS = "/usr/bin/btrfs"
+MOUNT = "/usr/bin/mount"
+UMOUNT = "/usr/bin/umount"
+MOUNTS = "/run/oculus-strata"
+SCHEDULE_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
+MIN_FREE = 0.10
+# A folder is only marked changed after looking at this much of it
+WALK_LIMIT = 4000
+BTRFS_ROOT_INODE = 256
+RENAME_EXCHANGE = 2
+AT_FDCWD = -100
+SYS_OPENAT2 = 437
+RESOLVE_NO_SYMLINKS = 0x04
+RESOLVE_BENEATH = 0x08
+
+
+class Failed(Exception):
+    pass
+
+
+# ---- the caller -----------------------------------------------------------------------------------------------------
+
+class Caller:
+    def __init__(self, environ):
+        self.uid = int(environ["OCULUS_CALLER_UID"])
+        self.user = environ["OCULUS_CALLER_USER"]
+        self.home = environ["OCULUS_CALLER_HOME"]
+        self.store = environ["OCULUS_STORE"]
+
+
+def is_subvolume(path):
+    info = os.lstat(path)
+    return stat.S_ISDIR(info.st_mode) and info.st_ino == BTRFS_ROOT_INODE
+
+
+def supported(home):
+    try:
+        return is_subvolume(home)
+    except OSError:
+        return False
+
+
+def run(*argv, **options):
+    result = subprocess.run(argv, capture_output=True, **options)
+    if result.returncode != 0:
+        raise Failed(result.stderr.decode(errors="replace").strip() or f"{argv[0]} failed")
+    return result.stdout
+
+
+# ---- snapshot names ---------------------------------------------------------------------------------------------------
+
+def stamp(now=None):
+    return (now or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S")
+
+
+def parse_name(name):
+    """(kind, datetime) of a snapshot name such as hourly-20261219-150000, else None."""
+    parts = name.rsplit("-", 2)
+    if len(parts) != 3 or not parts[0] or not set(parts[0]) <= SCHEDULE_CHARS:
+        return None
+    try:
+        return parts[0], datetime.datetime.strptime(f"{parts[1]}-{parts[2]}", "%Y%m%d-%H%M%S")
+    except ValueError:
+        return None
+
+
+def is_automatic(kind):
+    return kind not in ("manual", "before")
+
+
+def snapshots(store):
+    found = []
+    for name in os.listdir(store):
+        parsed = parse_name(name)
+        if parsed and os.path.isdir(os.path.join(store, name)):
+            found.append((parsed[1], name, parsed[0]))
+    found.sort()
+    return [{"name": name, "kind": kind, "time": int(time.timestamp())} for time, name, kind in found]
+
+
+def snapshot_path(store, name):
+    path = os.path.join(store, name)
+    if parse_name(name) is None or not os.path.isdir(path) or os.path.islink(path):
+        raise Failed("There is no such snapshot")
+    return path
+
+
+def free_fraction(path):
+    info = os.statvfs(path)
+    return info.f_bavail / info.f_blocks if info.f_blocks else 0
+
+
+# ---- creating and removing ------------------------------------------------------------------------------------------
+
+def delete(path):
+    run(BTRFS, "subvolume", "delete", path)
+
+
+def unchanged(older, newer):
+    """True when btrfs finds no difference between two read-only snapshots."""
+    send = subprocess.Popen([BTRFS, "send", "--quiet", "--no-data", "-p", older, newer], stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL)
+    dump = subprocess.run([BTRFS, "receive", "--dump"], stdin=send.stdout, capture_output=True, text=True)
+    send.stdout.close()
+    if send.wait() != 0 or dump.returncode != 0:
+        return False
+    return all(line.split(maxsplit=1)[0] == "snapshot" for line in dump.stdout.splitlines() if line.strip())
+
+
+def make_room(store, minimum=MIN_FREE, free=free_fraction, remove=delete):
+    """Drops the oldest automatic snapshots while the disk is nearly full."""
+    for snapshot in snapshots(store):
+        if free(store) >= minimum:
+            return
+        if is_automatic(snapshot["kind"]):
+            remove(os.path.join(store, snapshot["name"]))
+            run(BTRFS, "filesystem", "sync", store)
+    if free(store) < minimum:
+        raise Failed("The disk is nearly full")
+
+
+def create(caller, schedule):
+    if not supported(caller.home):
+        raise Failed("This home folder cannot be snapshotted")
+    kind = schedule or "manual"
+    if not set(kind) <= SCHEDULE_CHARS or (schedule and not is_automatic(kind)):
+        raise Failed("Not a schedule name")
+    if schedule:
+        make_room(caller.store)
+    elif free_fraction(caller.store) < 0.02:
+        raise Failed("The disk is full")
+    existing = snapshots(caller.store)
+    name = f"{kind}-{stamp()}"
+    path = os.path.join(caller.store, name)
+    if os.path.exists(path):
+        return {"name": name}
+    run(BTRFS, "subvolume", "snapshot", "-r", caller.home, path)
+    # Only a snapshot of the same schedule makes this one redundant: each keeps its own history
+    previous = [s for s in existing if s["kind"] == kind]
+    if schedule and previous and unchanged(os.path.join(caller.store, previous[-1]["name"]), path):
+        delete(path)
+        return {"name": None}
+    return {"name": name}
+
+
+def prune(caller, schedule, keep):
+    if not is_automatic(schedule) or not keep.isdigit() or int(keep) < 1:
+        raise Failed("Nothing may be pruned that way")
+    mine = [s for s in snapshots(caller.store) if s["kind"] == schedule]
+    gone = mine[:-int(keep)]
+    for snapshot in gone:
+        delete(os.path.join(caller.store, snapshot["name"]))
+    return {"removed": len(gone)}
+
+
+def remove(caller, name):
+    delete(snapshot_path(caller.store, name))
+    return {}
+
+
+def remove_automatic(caller):
+    for snapshot in snapshots(caller.store):
+        if is_automatic(snapshot["kind"]):
+            delete(os.path.join(caller.store, snapshot["name"]))
+    return {}
+
+
+def listing(caller):
+    info = os.statvfs(os.path.dirname(caller.store))
+    return {
+        "supported": supported(caller.home),
+        "free": info.f_bavail * info.f_frsize,
+        "total": info.f_blocks * info.f_frsize,
+        "snapshots": snapshots(caller.store),
+    }
+
+
+# ---- reading a snapshot -----------------------------------------------------------------------------------------------
+
+def bind_read_only(source, target, uid, gid):
+    """Mounts a snapshot for one person. An encrypted home can keep its files under another owner on disk than the
+    account's, so that one owner is translated to the account."""
+    info = os.lstat(source)
+    options = "ro,nosuid,nodev"
+    if info.st_uid != uid:
+        options += f",X-mount.idmap=u:{info.st_uid}:{uid}:1 g:{info.st_gid}:{gid}:1"
+    run(MOUNT, "--bind", "-o", options, source, target)
+
+
+def private_view(caller, name):
+    """The snapshot as the caller sees it, mounted where only this run of the helper can see it."""
+    path = snapshot_path(caller.store, name)
+    gid = pwd.getpwuid(caller.uid).pw_gid
+    if os.lstat(path).st_uid == caller.uid:
+        return path
+    # The action's unit has a /tmp of its own, gone when it ends
+    target = tempfile.mkdtemp(prefix="strata-")
+    bind_read_only(path, target, caller.uid, gid)
+    return target
+
+
+def become(uid):
+    """Everything from here on is done with the caller's own rights, so file permissions apply as they would."""
+    if os.getuid() == uid:
+        return
+    gid = pwd.getpwuid(uid).pw_gid
+    os.setgroups([])
+    os.setresgid(gid, gid, gid)
+    os.setresuid(uid, uid, uid)
+
+
+class OpenHow(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
+
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def open_beneath(root_fd, relative, flags=os.O_RDONLY):
+    """open() that cannot leave the folder, by .. or by a link."""
+    how = OpenHow(flags=flags | os.O_CLOEXEC, mode=0, resolve=RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)
+    fd = libc.syscall(SYS_OPENAT2, root_fd, os.fsencode(relative or "."), ctypes.byref(how), ctypes.sizeof(how))
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), relative)
+    return fd
+
+
+def check_relative(path, allow_empty=False):
+    if path == "" and allow_empty:
+        return
+    if not path or path.startswith("/") or any(part in ("", ".", "..") for part in path.split("/")):
+        raise Failed("Not a path inside the home folder")
+
+
+def entry_type(mode):
+    if stat.S_ISDIR(mode):
+        return "folder"
+    if stat.S_ISLNK(mode):
+        return "link"
+    return "file" if stat.S_ISREG(mode) else "other"
+
+
+def stat_at(dir_fd, name):
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return None
+
+
+def differs(old_fd, old, new_fd, new, name, budget):
+    """Whether `name` is not as it was. Looks inside folders until a difference turns up or the budget is spent."""
+    if stat.S_IFMT(old.st_mode) != stat.S_IFMT(new.st_mode):
+        return True
+    if stat.S_ISLNK(old.st_mode):
+        return os.readlink(name, dir_fd=old_fd) != os.readlink(name, dir_fd=new_fd)
+    if not stat.S_ISDIR(old.st_mode):
+        return (old.st_size, old.st_mtime_ns) != (new.st_size, new.st_mtime_ns)
+    try:
+        inner_old = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=old_fd)
+    except OSError:
+        return False
+    try:
+        inner_new = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=new_fd)
+    except OSError:
+        os.close(inner_old)
+        return True
+    try:
+        names = os.listdir(inner_old)
+        if set(names) != set(os.listdir(inner_new)):
+            return True
+        for child in names:
+            budget[0] -= 1
+            if budget[0] < 0:
+                return False
+            a, b = stat_at(inner_old, child), stat_at(inner_new, child)
+            if a is None or b is None or differs(inner_old, a, inner_new, b, child, budget):
+                return True
+        return False
+    finally:
+        os.close(inner_old)
+        os.close(inner_new)
+
+
+def compare(old_root, new_root, folder):
+    """The snapshot's entries of one folder, each as it compares with the home now."""
+    old_fd = open_beneath(old_root, folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        new_fd = open_beneath(new_root, folder, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        new_fd = None
+    entries = []
+    for name in os.listdir(old_fd):
+        old = stat_at(old_fd, name)
+        if old is None:
+            continue
+        new = stat_at(new_fd, name) if new_fd is not None else None
+        status = "deleted" if new is None else (
+            "changed" if differs(old_fd, old, new_fd, new, name, [WALK_LIMIT]) else "same")
+        entries.append({"name": name, "type": entry_type(old.st_mode), "size": old.st_size,
+                        "modified": int(old.st_mtime), "status": status})
+    entries.sort(key=lambda e: (e["type"] != "folder", e["name"].lower()))
+    os.close(old_fd)
+    if new_fd is not None:
+        os.close(new_fd)
+    return entries
+
+
+def ls(caller, name, folder=""):
+    check_relative(folder, allow_empty=True)
+    view = private_view(caller, name)
+    old_root = os.open(view, os.O_RDONLY | os.O_DIRECTORY)
+    become(caller.uid)
+    new_root = os.open(caller.home, os.O_RDONLY | os.O_DIRECTORY)
+    return {"entries": compare(old_root, new_root, folder)}
+
+
+# ---- restoring --------------------------------------------------------------------------------------------------------
+
+def copy_entry(source_fd, source_name, target_fd, target_name):
+    """Copies one file, link or folder. Shares the data on disk where btrfs can."""
+    info = os.stat(source_name, dir_fd=source_fd, follow_symlinks=False)
+    if stat.S_ISLNK(info.st_mode):
+        os.symlink(os.readlink(source_name, dir_fd=source_fd), target_name, dir_fd=target_fd)
+    elif stat.S_ISDIR(info.st_mode):
+        os.mkdir(target_name, 0o700, dir_fd=target_fd)
+        inner_source = os.open(source_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=source_fd)
+        inner_target = os.open(target_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=target_fd)
+        try:
+            for child in os.listdir(inner_source):
+                copy_entry(inner_source, child, inner_target, child)
+            os.fchmod(inner_target, stat.S_IMODE(info.st_mode))
+            os.utime(inner_target, ns=(info.st_atime_ns, info.st_mtime_ns))
+        finally:
+            os.close(inner_source)
+            os.close(inner_target)
+    elif stat.S_ISREG(info.st_mode):
+        source = os.open(source_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=source_fd)
+        try:
+            target = os.open(target_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=target_fd)
+            try:
+                offset = 0
+                while offset < info.st_size:
+                    try:
+                        copied = os.copy_file_range(source, target, info.st_size - offset)
+                    except OSError:
+                        copied = os.sendfile(target, source, offset, info.st_size - offset)
+                    if copied == 0:
+                        break
+                    offset += copied
+                os.fchmod(target, stat.S_IMODE(info.st_mode) & 0o777)
+                os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+            finally:
+                os.close(target)
+        finally:
+            os.close(source)
+    # Sockets and pipes belong to programs that are running; there is nothing to bring back
+
+
+def free_name(dir_fd, name, label):
+    stem, ext = os.path.splitext(name)
+    for number in range(1, 1000):
+        candidate = f"{stem} ({label}{'' if number == 1 else f' {number}'}){ext}"
+        if stat_at(dir_fd, candidate) is None:
+            return candidate
+    raise Failed("Too many earlier copies")
+
+
+def restore_into(old_root, new_root, path):
+    """Puts `path` back where it was. What is there now is renamed, never overwritten."""
+    folder, _, name = path.rpartition("/")
+    source = open_beneath(old_root, folder, os.O_RDONLY | os.O_DIRECTORY)
+    current = os.dup(new_root)
+    # Make the folders that have gone since
+    walked = []
+    for part in folder.split("/") if folder else []:
+        walked.append(part)
+        if stat_at(current, part) is None:
+            os.mkdir(part, 0o700, dir_fd=current)
+        os.close(current)
+        current = open_beneath(new_root, "/".join(walked), os.O_RDONLY | os.O_DIRECTORY)
+    partial = free_name(current, name, "restoring")
+    copy_entry(source, name, current, partial)
+    kept = None
+    if stat_at(current, name) is not None:
+        kept = free_name(current, name, "before restore")
+        os.rename(name, kept, src_dir_fd=current, dst_dir_fd=current)
+    os.rename(partial, name, src_dir_fd=current, dst_dir_fd=current)
+    os.close(source)
+    os.close(current)
+    return kept
+
+
+def restore(caller, name, path):
+    check_relative(path)
+    view = private_view(caller, name)
+    old_root = os.open(view, os.O_RDONLY | os.O_DIRECTORY)
+    become(caller.uid)
+    new_root = os.open(caller.home, os.O_RDONLY | os.O_DIRECTORY)
+    return {"kept": restore_into(old_root, new_root, path)}
+
+
+def browse(caller, name):
+    """A read-only copy of the snapshot that Files can open. One at a time per person."""
+    path = snapshot_path(caller.store, name)
+    mine = os.path.join(MOUNTS, str(caller.uid))
+    gid = pwd.getpwuid(caller.uid).pw_gid
+    os.makedirs(mine, mode=0o700, exist_ok=True)
+    os.chmod(MOUNTS, 0o755)
+    for old in os.listdir(mine):
+        subprocess.run([UMOUNT, "--lazy", os.path.join(mine, old)], capture_output=True)
+        os.rmdir(os.path.join(mine, old))
+    os.chown(mine, caller.uid, gid)
+    target = os.path.join(mine, name)
+    os.mkdir(target, 0o700)
+    bind_read_only(path, target, caller.uid, gid)
+    return {"path": target}
+
+
+# ---- rolling back -----------------------------------------------------------------------------------------------------
+
+def exchange(a, b):
+    """Swaps two names in one step: there is never a moment without a home folder."""
+    if libc.renameat2(AT_FDCWD, os.fsencode(a), AT_FDCWD, os.fsencode(b), RENAME_EXCHANGE) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), a)
+
+
+def copy_account_files(source, target):
+    """systemd-homed keeps the account's own record inside the home: today's stays, whatever the snapshot had."""
+    for name in os.listdir(target):
+        if name.startswith(".identity"):
+            os.unlink(os.path.join(target, name))
+    for name in os.listdir(source):
+        if name.startswith(".identity"):
+            old, new = os.path.join(source, name), os.path.join(target, name)
+            shutil.copy2(old, new, follow_symlinks=False)
+            info = os.lstat(old)
+            os.chown(new, info.st_uid, info.st_gid, follow_symlinks=False)
+
+
+def rollback(caller, name):
+    """Run at boot, before any home is in use. The home as it is now is moved into the store, never deleted, and
+    running this again after a power cut does no harm."""
+    snapshot = snapshot_path(caller.store, name)
+    image = caller.home + ".homedir"
+    target = image if os.path.isdir(image) else caller.home
+    if not is_subvolume(target):
+        raise Failed("This home folder cannot be rolled back")
+    fresh = target + ".strata-new"
+
+    def keep(path):
+        number, label = 0, stamp()
+        while os.path.exists(os.path.join(caller.store, f"before-{label}")):
+            number += 1
+            label = stamp(datetime.datetime.now() + datetime.timedelta(seconds=number))
+        os.rename(path, os.path.join(caller.store, f"before-{label}"))
+
+    if os.path.lexists(fresh):
+        # Left by a run that was cut short: either a half made copy or the home it replaced. Either is kept.
+        keep(fresh)
+    run(BTRFS, "subvolume", "snapshot", snapshot, fresh)
+    copy_account_files(target, fresh)
+    run(BTRFS, "filesystem", "sync", fresh)
+    exchange(fresh, target)
+    keep(fresh)
+    run(BTRFS, "filesystem", "sync", target)
+    return {}
+
+
+COMMANDS = {
+    "list": (listing, 0, 0),
+    "create": (lambda caller: create(caller, None), 0, 0),
+    "create-auto": (create, 1, 1),
+    "prune": (prune, 2, 2),
+    "delete": (remove, 1, 1),
+    "remove-automatic": (remove_automatic, 0, 0),
+    "ls": (ls, 1, 2),
+    "restore": (restore, 2, 2),
+    "browse": (browse, 1, 1),
+    "rollback": (rollback, 1, 1),
+}
+
+
+def main(argv, environ=os.environ):
+    try:
+        function, least, most = COMMANDS[argv[1]]
+        arguments = argv[2:]
+        if not least <= len(arguments) <= most:
+            raise Failed("Wrong number of arguments")
+        print(json.dumps(function(Caller(environ), *arguments)))
+        return 0
+    except (Failed, OSError) as e:
+        print(json.dumps({"error": str(e)}))
+        return 1
+    except (KeyError, IndexError):
+        print(json.dumps({"error": "Not a request this helper knows"}))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
