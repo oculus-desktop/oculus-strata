@@ -5,7 +5,7 @@ check() { local name=$1; shift; local out; if out=$("$@" 2>&1); then echo "PASS 
 ID=com.oculusdesktop.strata; HOME_=/var/home/spikeu
 U=(runuser -u spikeu -- env XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus)
 S=(busctl call com.oculusdesktop.AppServices /com/oculusdesktop/AppServices com.oculusdesktop.AppServices)
-printf '[Application]\nname=%s\n' $ID >/root/flatpak-info; chmod 644 /root/flatpak-info; cp /root/flatpak-info /tmp/strata-info; chmod 644 /tmp/strata-info
+printf '[Application]\nname=%s\n[Instance]\napp-path=/var/lib/flatpak/app/%s/x86_64/master/c/files\n' $ID $ID >/root/flatpak-info; chmod 644 /root/flatpak-info; cp /root/flatpak-info /tmp/strata-info; chmod 644 /tmp/strata-info
 # The app: a process that has the app's /.flatpak-info, as one in its sandbox does
 A=("${U[@]}" bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --ro-bind /etc /etc --proc /proc --dev /dev --bind /run /run --ro-bind /tmp/strata-info /.flatpak-info
    busctl --user --timeout=90 call com.oculusdesktop.Services.$ID.manager /com/oculusdesktop/Strata com.oculusdesktop.Strata)
@@ -44,7 +44,7 @@ check browse app Browse s "$name"
 view=/run/oculus-strata/1001/$name
 check browse-readable "${U[@]}" cat $view/docs/report
 check browse-read-only bash -c "! ${U[*]} touch $view/docs/x"
-check other-program-refused has 'Only Strata' "${U[@]}" busctl --user call com.oculusdesktop.Services.$ID.manager /com/oculusdesktop/Strata com.oculusdesktop.Strata GetStatus
+check other-program-refused has 'Access denied' "${U[@]}" busctl --user call com.oculusdesktop.Services.$ID.manager /com/oculusdesktop/Strata com.oculusdesktop.Strata GetStatus
 
 check prepare-schedule app PrepareSchedule s hourly
 T=("${U[@]}" systemctl --user start oas-${ID}_snapshot@hourly.service)
