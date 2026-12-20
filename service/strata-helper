@@ -11,6 +11,7 @@ Every command prints one line of JSON. Exit status 1 with {"error": …} when it
 """
 import ctypes
 import datetime
+import errno
 import json
 import os
 import pwd
@@ -21,8 +22,6 @@ import sys
 import tempfile
 
 BTRFS = "/usr/bin/btrfs"
-MOUNT = "/usr/bin/mount"
-UMOUNT = "/usr/bin/umount"
 MOUNTS = "/run/oculus-strata"
 SCHEDULE_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
 MIN_FREE = 0.10
@@ -31,9 +30,6 @@ WALK_LIMIT = 4000
 BTRFS_ROOT_INODE = 256
 RENAME_EXCHANGE = 2
 AT_FDCWD = -100
-SYS_OPENAT2 = 437
-RESOLVE_NO_SYMLINKS = 0x04
-RESOLVE_BENEATH = 0x08
 
 
 class Failed(Exception):
@@ -188,7 +184,7 @@ def remove_automatic(caller):
 
 
 def listing(caller):
-    info = os.statvfs(os.path.dirname(caller.store))
+    info = os.statvfs(caller.store)
     return {
         "supported": supported(caller.home),
         "free": info.f_bavail * info.f_frsize,
@@ -199,14 +195,84 @@ def listing(caller):
 
 # ---- reading a snapshot -----------------------------------------------------------------------------------------------
 
+# The helper is not root, and mount(8) only mounts for root: these are the calls it would make
+SYS_OPEN_TREE, SYS_MOVE_MOUNT, SYS_MOUNT_SETATTR = 428, 429, 442
+OPEN_TREE_CLONE, AT_EMPTY_PATH, MOVE_MOUNT_F_EMPTY_PATH = 1, 0x1000, 0x4
+MOUNT_ATTR_RDONLY, MOUNT_ATTR_NOSUID, MOUNT_ATTR_NODEV, MOUNT_ATTR_IDMAP = 0x1, 0x2, 0x4, 0x00100000
+CLONE_NEWUSER = 0x10000000
+MNT_DETACH = 2
+
+
+class MountAttr(ctypes.Structure):
+    _fields_ = [("attr_set", ctypes.c_uint64), ("attr_clr", ctypes.c_uint64), ("propagation", ctypes.c_uint64),
+                ("userns_fd", ctypes.c_uint64)]
+
+
+def system_call(result, path):
+    if result < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), path)
+    return result
+
+
+def owner_map(on_disk_uid, uid, on_disk_gid, gid):
+    """A user namespace that stands for "files of this owner on disk are that account's", which is how the kernel is
+    told to translate the owners of a mount."""
+    entered, enter = os.pipe()
+    leave, left = os.pipe()
+    child = os.fork()
+    if child == 0:
+        try:
+            os.close(entered)
+            os.close(left)
+            if libc.unshare(CLONE_NEWUSER) == 0:
+                os.write(enter, b"1")
+            os.read(leave, 1)
+        finally:
+            os._exit(0)
+    os.close(enter)
+    os.close(leave)
+    try:
+        if os.read(entered, 1) != b"1":
+            raise Failed("This snapshot's owner cannot be translated")
+        for kind, inside, outside in (("uid", on_disk_uid, uid), ("gid", on_disk_gid, gid)):
+            with open(f"/proc/{child}/{kind}_map", "w") as f:
+                f.write(f"{inside} {outside} 1")
+        return os.open(f"/proc/{child}/ns/user", os.O_RDONLY | os.O_CLOEXEC)
+    finally:
+        os.close(entered)
+        os.close(left)
+        os.waitpid(child, 0)
+
+
 def bind_read_only(source, target, uid, gid):
     """Mounts a snapshot for one person. An encrypted home can keep its files under another owner on disk than the
     account's, so that one owner is translated to the account."""
     info = os.lstat(source)
-    options = "ro,nosuid,nodev"
-    if info.st_uid != uid:
-        options += f",X-mount.idmap=u:{info.st_uid}:{uid}:1 g:{info.st_gid}:{gid}:1"
-    run(MOUNT, "--bind", "-o", options, source, target)
+    tree = system_call(libc.syscall(SYS_OPEN_TREE, AT_FDCWD, os.fsencode(source),
+                                    OPEN_TREE_CLONE | os.O_CLOEXEC), source)
+    try:
+        attr = MountAttr(attr_set=MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV)
+        namespace = None
+        if info.st_uid != uid:
+            namespace = owner_map(info.st_uid, uid, info.st_gid, gid)
+            attr.attr_set |= MOUNT_ATTR_IDMAP
+            attr.userns_fd = namespace
+        try:
+            system_call(libc.syscall(SYS_MOUNT_SETATTR, tree, b"", AT_EMPTY_PATH, ctypes.byref(attr),
+                                     ctypes.sizeof(attr)), source)
+        finally:
+            if namespace is not None:
+                os.close(namespace)
+        system_call(libc.syscall(SYS_MOVE_MOUNT, tree, b"", AT_FDCWD, os.fsencode(target), MOVE_MOUNT_F_EMPTY_PATH),
+                    target)
+    finally:
+        os.close(tree)
+
+
+def unmount(path):
+    """Detaches what is mounted at `path`, if anything is."""
+    libc.umount2(os.fsencode(path), MNT_DETACH)
 
 
 def private_view(caller, name):
@@ -231,20 +297,25 @@ def become(uid):
     os.setresuid(uid, uid, uid)
 
 
-class OpenHow(ctypes.Structure):
-    _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
-
-
 libc = ctypes.CDLL(None, use_errno=True)
 
 
 def open_beneath(root_fd, relative, flags=os.O_RDONLY):
-    """open() that cannot leave the folder, by .. or by a link."""
-    how = OpenHow(flags=flags | os.O_CLOEXEC, mode=0, resolve=RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)
-    fd = libc.syscall(SYS_OPENAT2, root_fd, os.fsencode(relative or "."), ctypes.byref(how), ctypes.sizeof(how))
-    if fd < 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error), relative)
+    """open() that cannot leave the folder, by .. or by a link: one name at a time, following none. (openat2 would do
+    it in one call, but it is not there for a helper that may not make setuid files.)"""
+    parts = relative.split("/") if relative else ["."]
+    if ".." in parts or "" in parts:
+        raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), relative)
+    fd = os.dup(root_fd)
+    try:
+        for number, part in enumerate(parts, 1):
+            how = flags if number == len(parts) else os.O_PATH | os.O_DIRECTORY
+            step = os.open(part, how | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            os.close(fd)
+            fd = step
+    except OSError as error:
+        os.close(fd)
+        raise OSError(error.errno, error.strerror, relative) from None
     return fd
 
 
@@ -499,7 +570,7 @@ def browse(caller, name):
     os.makedirs(mine, mode=0o700, exist_ok=True)
     os.chmod(MOUNTS, 0o755)
     for old in os.listdir(mine):
-        subprocess.run([UMOUNT, "--lazy", os.path.join(mine, old)], capture_output=True)
+        unmount(os.path.join(mine, old))
         os.rmdir(os.path.join(mine, old))
     os.chown(mine, caller.uid, gid)
     target = os.path.join(mine, name)

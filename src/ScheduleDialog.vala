@@ -103,6 +103,8 @@ public class Strata.ScheduleDialog : Granite.Dialog {
             problem.label = "";
         } catch (Error e) {
             problem.label = e.message;
+            // The switch shows what really is
+            load.begin ();
         }
     }
 

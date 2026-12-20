@@ -23,7 +23,7 @@ touch /var/lib/flatpak/.changed; sleep 4
 digest=$("${S[@]}" Review s $ID | grep -o '\\"digest\\":\\"[0-9a-f]*' | grep -o '[0-9a-f]\{64\}')
 "${U[@]}" "${S[@]}" Approve ss $ID "$digest"; sleep 4
 "${U[@]}" systemctl --user daemon-reload; "${U[@]}" busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null; sleep 2
-check units-there test -e /etc/systemd/user/oas-$ID-manager.service
+check units-there test -e /etc/systemd/user/oas-${ID}_manager.service
 
 rm -rf $HOME_/docs; "${U[@]}" mkdir -p $HOME_/docs/sub; "${U[@]}" sh -c "echo original >$HOME_/docs/report; echo keep >$HOME_/docs/sub/deep; echo gone >$HOME_/docs/gone"
 check create has 'manual-' app CreateSnapshot s first
@@ -46,7 +46,8 @@ check browse-readable "${U[@]}" cat $view/docs/report
 check browse-read-only bash -c "! ${U[*]} touch $view/docs/x"
 check other-program-refused has 'Only Strata' "${U[@]}" busctl --user call com.oculusdesktop.Services.$ID.manager /com/oculusdesktop/Strata com.oculusdesktop.Strata GetStatus
 
-T=("${U[@]}" systemctl --user start oas-$ID-snapshot@hourly.service)
+check prepare-schedule app PrepareSchedule s hourly
+T=("${U[@]}" systemctl --user start oas-${ID}_snapshot@hourly.service)
 count() { ls /var/home/.oculus-store/$ID/1001 | grep -c "^hourly-"; }
 check timer-snapshot "${T[@]}"
 check timer-snapshot-made test "$(count)" = 1

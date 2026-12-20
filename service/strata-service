@@ -36,6 +36,7 @@ XML = """<node><interface name="com.oculusdesktop.Strata">
   <method name="DeleteSnapshot"><arg type="s" direction="in"/></method>
   <method name="Restore"><arg type="s" direction="in"/><arg type="s" direction="in"/>
     <arg type="s" direction="out"/></method>
+  <method name="PrepareSchedule"><arg type="s" direction="in"/></method>
   <method name="SetRetention"><arg type="s" direction="in"/><arg type="u" direction="in"/></method>
   <method name="SetComment"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
   <method name="ScheduleRollback"><arg type="s" direction="in"/></method>
@@ -164,6 +165,11 @@ class Manager:
 
     def Restore(self, name, path):
         return self.host.run("restore", name=name, path=path).get("kept") or ""
+
+    def PrepareSchedule(self, schedule):
+        # A timer can't ask anyone for a password, so the access it needs is asked for while someone is here. Pruning
+        # to what is kept anyway is the smallest thing under that access.
+        self.host.run("prune-auto", schedule=schedule, keep=str(self.settings.keep(schedule)))
 
     def SetRetention(self, schedule, keep):
         if not schedule or len(schedule) > 32 or not 1 <= keep <= 1000:

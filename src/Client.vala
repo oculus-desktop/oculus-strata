@@ -258,6 +258,10 @@ namespace Strata {
         }
 
         public async void save_schedule (Schedule schedule) throws Error {
+            if (schedule.enabled) {
+                // Asks for the password once, if snapshots haven't been allowed yet
+                yield call ("PrepareSchedule", new Variant ("(s)", schedule.name));
+            }
             string[] calendar = {}, cron = {}, after = {};
             foreach (unowned var time in schedule.times.data) {
                 switch (time.key ()) {
