@@ -1,0 +1,10 @@
+[Contractor Entry]
+Name=File History…
+Description=See earlier versions of this item and get one back
+Icon=com.oculusdesktop.strata
+MimeType=!x-oculus/nothing
+Exec=com.oculusdesktop.strata --history %F
+X-Oculus-Grant=true
+# Only items in the home folder are in snapshots
+X-Oculus-Location=home
+X-Oculus-SortOrder=5

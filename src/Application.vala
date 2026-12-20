@@ -16,9 +16,39 @@ public class Strata.Application : Gtk.Application {
         quit.activate.connect (() => this.quit ());
         add_action (quit);
         set_accels_for_action ("app.quit", { "<Control>q" });
+        set_accels_for_action ("win.close", { "<Control>w" });
+        set_accels_for_action ("win.back", { "<Alt>Left" });
+        set_accels_for_action ("win.forward", { "<Alt>Right" });
+        set_accels_for_action ("win.up", { "<Alt>Up" });
+        set_accels_for_action ("win.search", { "<Control>f" });
+        set_accels_for_action ("win.take", { "<Control>n" });
+        set_accels_for_action ("win.location", { "<Control>l" });
+        set_accels_for_action ("win.view-mode::grid", { "<Control>1" });
+        set_accels_for_action ("win.view-mode::list", { "<Control>2" });
+        set_accels_for_action ("win.view-mode::columns", { "<Control>3" });
     }
 
+    /* "File History…" in Files starts a process of its own for this: it has to live while the dialog is open, as what
+     * was clicked is only handed to it for that long */
+    private string[] history_of = {};
+
     protected override void activate () {
+        if (history_of.length > 0) {
+            try {
+                var client = new Client ();
+                foreach (unowned var item in history_of) {
+                    var file = File.new_for_commandline_arg (item);
+                    var dialog = new HistoryDialog (client, HistoryDialog.relative_to_home (file), file.get_basename ()) {
+                        application = this
+                    };
+                    dialog.present ();
+                }
+            } catch (Error e) {
+                critical ("No session bus: %s", e.message);
+            }
+            return;
+        }
+
         if (active_window == null) {
             try {
                 new MainWindow (this, new Client ()).present ();
@@ -33,6 +63,13 @@ public class Strata.Application : Gtk.Application {
     public static int main (string[] args) {
         Intl.setlocale (LocaleCategory.ALL, "");
         Intl.textdomain ("com.oculusdesktop.strata");
-        return new Application ().run (args);
+        var application = new Application ();
+        if (args.length > 2 && args[1] == "--history") {
+            application.flags |= ApplicationFlags.NON_UNIQUE;
+            // A handful at most: each is a window
+            application.history_of = args[2:int.min (args.length, 7)];
+            return application.run ({ args[0] });
+        }
+        return application.run (args);
     }
 }

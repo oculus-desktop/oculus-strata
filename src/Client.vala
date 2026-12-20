@@ -17,6 +17,86 @@ namespace Strata {
         public string kind;
         public string status;
         public uint64 size;
+
+        public Icon icon () {
+            if (kind == "folder") {
+                return new ThemedIcon ("folder");
+            }
+            bool uncertain;
+            return ContentType.get_icon (ContentType.guess (name, null, out uncertain));
+        }
+
+        /* What happened to it since the snapshot */
+        public string change () {
+            switch (status) {
+                case "deleted":
+                    return _("Deleted");
+                case "changed":
+                    return _("Changed");
+                default:
+                    return "";
+            }
+        }
+
+        /* Folders first, then by name, as in Files */
+        public static int compare (Entry a, Entry b) {
+            var folders = (int) (b.kind == "folder") - (int) (a.kind == "folder");
+            return folders != 0 ? folders : compare_names (a, b);
+        }
+
+        public static int compare_names (Entry a, Entry b) {
+            return strcmp (a.name.collate_key_for_filename (), b.name.collate_key_for_filename ());
+        }
+    }
+
+    /* What an item was over a run of snapshots that all held the same thing */
+    public class Version : Object {
+        public string name = "";
+        public bool present;
+        public string kind_of = "";
+        public bool current;
+        public uint64 size;
+        public int count;
+        public DateTime? time;
+
+        public static Version from (Json.Object item) {
+            var version = new Version () {
+                present = item.get_boolean_member ("present"),
+                kind_of = item.get_null_member ("type") ? "" : item.get_string_member ("type"),
+                size = item.get_int_member ("size")
+            };
+            if (item.has_member ("name")) {
+                version.name = item.get_string_member ("name");
+                version.current = item.get_boolean_member ("current");
+                version.count = (int) item.get_int_member ("count");
+                version.time = new DateTime.from_unix_local (item.get_int_member ("time"));
+            }
+            return version;
+        }
+
+        /* The newest snapshot holding it */
+        public string when () {
+            return time.format (Granite.DateTime.get_default_date_format (true, true, true)
+                                + ", " + Granite.DateTime.get_default_time_format ());
+        }
+
+        public string detail (bool is_now) {
+            string[] parts = {};
+            if (!present) {
+                parts += is_now ? _("Deleted") : _("Did not exist");
+            } else {
+                if (kind_of != "folder") {
+                    parts += format_size (size);
+                }
+                if (current && !is_now) {
+                    parts += _("Same as now");
+                }
+            }
+            if (count > 1) {
+                parts += ngettext ("in %d snapshot", "in %d snapshots", count).printf (count);
+            }
+            return string.joinv (" · ", parts);
+        }
     }
 
     public class Status : Object {
@@ -100,6 +180,20 @@ namespace Strata {
 
         public async void remove (string snapshot) throws Error {
             yield call ("DeleteSnapshot", new Variant ("(s)", snapshot));
+        }
+
+        public async Version[] history (string path, out Version current) throws Error {
+            var object = parse (yield call ("History", new Variant ("(s)", path))).get_object ();
+            current = Version.from (object.get_object_member ("current"));
+            Version[] versions = {};
+            foreach (var node in object.get_array_member ("versions").get_elements ()) {
+                versions += Version.from (node.get_object ());
+            }
+            return versions;
+        }
+
+        public async void browse_folder (string snapshot, string folder) throws Error {
+            yield call ("BrowseFolder", new Variant ("(ss)", snapshot, folder));
         }
 
         public async void browse (string snapshot) throws Error {

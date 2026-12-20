@@ -1,12 +1,17 @@
 schedule_source = files('Schedule.vala')
+paths_source = files('Paths.vala')
 
 executable(
     app_id,
     'Application.vala',
     'Client.vala',
+    'ColumnsView.vala',
+    'HistoryDialog.vala',
+    'LocationBar.vala',
     'MainWindow.vala',
     'ScheduleDialog.vala',
     schedule_source,
+    paths_source,
     dependencies: [
         dependency('glib-2.0', version: '>= 2.80'),
         dependency('gtk4', version: '>= 4.14'),

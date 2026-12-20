@@ -422,6 +422,75 @@ def restore(caller, name, path):
     return {"kept": restore_into(old_root, new_root, path)}
 
 
+# ---- one item through time --------------------------------------------------------------------------------------------
+
+def look_up(root_fd, path):
+    """(the folder holding `path`, open, and what `path` is there), or (None, None) when it was not there."""
+    folder, _, name = path.rpartition("/")
+    try:
+        folder_fd = open_beneath(root_fd, folder, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return None, None
+    info = stat_at(folder_fd, name)
+    if info is None:
+        os.close(folder_fd)
+        return None, None
+    return folder_fd, info
+
+
+def same_item(a, b, name):
+    """Whether two look_up results are one version of the item."""
+    if a[1] is None or b[1] is None:
+        return a[1] is None and b[1] is None
+    return not differs(a[0], a[1], b[0], b[1], name, [WALK_LIMIT])
+
+
+def described(info):
+    if info is None:
+        return {"present": False, "type": None, "size": 0, "modified": 0}
+    return {"present": True, "type": entry_type(info.st_mode), "size": info.st_size, "modified": int(info.st_mtime)}
+
+
+def versions(current_root, roots, path):
+    """What `path` has been. `roots` is (snapshot, open root) oldest first; snapshots that hold the same thing are one
+    version, named after the newest of them. Versions come newest first."""
+    name = path.rpartition("/")[2]
+    now = look_up(current_root, path)
+    found, previous = [], None
+    for snapshot, root_fd in roots:
+        item = look_up(root_fd, path)
+        if previous is not None and same_item(previous, item, name):
+            found[-1].update(name=snapshot["name"], kind=snapshot["kind"], time=snapshot["time"],
+                             count=found[-1]["count"] + 1)
+        else:
+            found.append({"name": snapshot["name"], "kind": snapshot["kind"], "time": snapshot["time"],
+                          "since": snapshot["time"], "count": 1, **described(item[1])})
+        found[-1]["current"] = same_item(item, now, name)
+        if previous is not None and previous[0] is not None:
+            os.close(previous[0])
+        previous = item
+    for item in (previous, now):
+        if item is not None and item[0] is not None:
+            os.close(item[0])
+    # Before it first existed there is nothing to tell
+    while found and not found[0]["present"]:
+        found.pop(0)
+    found.reverse()
+    return {"current": described(now[1]), "versions": found}
+
+
+def history(caller, path):
+    check_relative(path)
+    roots = []
+    for snapshot in snapshots(caller.store):
+        # Opened before giving up the right to reach the snapshots
+        view = private_view(caller, snapshot["name"])
+        roots.append((snapshot, os.open(view, os.O_RDONLY | os.O_DIRECTORY)))
+    become(caller.uid)
+    new_root = os.open(caller.home, os.O_RDONLY | os.O_DIRECTORY)
+    return versions(new_root, roots, path)
+
+
 def browse(caller, name):
     """A read-only copy of the snapshot that Files can open. One at a time per person."""
     path = snapshot_path(caller.store, name)
@@ -499,6 +568,7 @@ COMMANDS = {
     "remove-automatic": (remove_automatic, 0, 0),
     "ls": (ls, 1, 2),
     "restore": (restore, 2, 2),
+    "history": (history, 1, 1),
     "browse": (browse, 1, 1),
     "rollback": (rollback, 1, 1),
 }

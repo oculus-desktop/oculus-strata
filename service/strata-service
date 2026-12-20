@@ -30,6 +30,8 @@ XML = """<node><interface name="com.oculusdesktop.Strata">
   <method name="ListDirectory"><arg type="s" direction="in"/><arg type="s" direction="in"/>
     <arg type="s" direction="out"/></method>
   <method name="Browse"><arg type="s" direction="in"/></method>
+  <method name="BrowseFolder"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
+  <method name="History"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
   <method name="CreateSnapshot"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
   <method name="DeleteSnapshot"><arg type="s" direction="in"/></method>
   <method name="Restore"><arg type="s" direction="in"/><arg type="s" direction="in"/>
@@ -137,6 +139,16 @@ class Manager:
 
     def Browse(self, name):
         self.show(self.host.run("browse", name=name)["path"])
+
+    def BrowseFolder(self, name, folder):
+        """Opens Files at a folder of a snapshot."""
+        if folder.startswith("/") or ".." in folder.split("/"):
+            raise Failed("Not a folder inside the home folder")
+        path = self.host.run("browse", name=name)["path"]
+        self.show(os.path.join(path, folder) if folder else path)
+
+    def History(self, path):
+        return json.dumps(self.host.run("history", path=path))
 
     def CreateSnapshot(self, comment):
         name = self.host.run("create")["name"]

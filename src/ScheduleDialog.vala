@@ -4,14 +4,12 @@
  */
 
 /* Which snapshots are taken by themselves, when, and how many of each are kept */
-public class Strata.ScheduleDialog : Gtk.Window {
+public class Strata.ScheduleDialog : Granite.Dialog {
     public Client client { get; construct; }
     public Json.Object keep { get; construct; }
 
     private GenericArray<Schedule> schedules = new GenericArray<Schedule> ();
-    private Gtk.Box rows;
-    private Gtk.Stack pages;
-    private Gtk.Box editor;
+    private Gtk.ListBox rows;
     private Gtk.Label problem;
 
     public ScheduleDialog (Client client, Json.Object keep) {
@@ -20,28 +18,28 @@ public class Strata.ScheduleDialog : Gtk.Window {
 
     construct {
         title = _("Automatic Snapshots");
-        set_default_size (520, 420);
+        set_default_size (540, 440);
 
-        rows = new Gtk.Box (VERTICAL, 12);
-        var add = new Gtk.Button.with_label (_("Add Schedule")) { halign = START };
-        add.clicked.connect (() => edit (null));
+        rows = new Gtk.ListBox () { selection_mode = NONE, show_separators = true };
+        rows.add_css_class (Granite.CssClass.CARD);
 
-        var list = new Gtk.Box (VERTICAL, 12) { margin_top = 12, margin_bottom = 12, margin_start = 12, margin_end = 12 };
-        list.append (rows);
-        list.append (add);
+        problem = new Gtk.Label ("") { wrap = true, xalign = 0 };
+        problem.add_css_class (Granite.CssClass.ERROR);
 
-        editor = new Gtk.Box (VERTICAL, 12) { margin_top = 12, margin_bottom = 12, margin_start = 12, margin_end = 12 };
-
-        pages = new Gtk.Stack () { vexpand = true };
-        pages.add_named (new Gtk.ScrolledWindow () { child = list }, "list");
-        pages.add_named (new Gtk.ScrolledWindow () { child = editor }, "editor");
-
-        problem = new Gtk.Label ("") { wrap = true, xalign = 0, margin_start = 12, margin_end = 12, margin_bottom = 6 };
-
-        var box = new Gtk.Box (VERTICAL, 0);
-        box.append (pages);
+        var box = new Gtk.Box (VERTICAL, 6) { margin_start = 12, margin_end = 12 };
+        box.append (new Granite.HeaderLabel (_("Automatic Snapshots")));
+        box.append (new Gtk.ScrolledWindow () { child = rows, hscrollbar_policy = NEVER, vexpand = true });
         box.append (problem);
-        child = box;
+        get_content_area ().append (box);
+
+        var add = (Gtk.Button) add_button (_("Add Schedule…"), Gtk.ResponseType.APPLY);
+        add.clicked.connect (() => edit (null));
+        add_button (_("Close"), Gtk.ResponseType.CLOSE);
+        response.connect ((id) => {
+            if (id == Gtk.ResponseType.CLOSE) {
+                close ();
+            }
+        });
 
         load.begin ();
     }
@@ -58,10 +56,7 @@ public class Strata.ScheduleDialog : Gtk.Window {
             return;
         }
 
-        Gtk.Widget? child;
-        while ((child = rows.get_first_child ()) != null) {
-            rows.remove (child);
-        }
+        rows.remove_all ();
         foreach (unowned var schedule in schedules.data) {
             rows.append (row (schedule));
         }
@@ -79,6 +74,7 @@ public class Strata.ScheduleDialog : Gtk.Window {
         text.append (new Gtk.Label (schedule.title ()) { xalign = 0 });
         var summary = new Gtk.Label (schedule.summary ()) { xalign = 0, wrap = true };
         summary.add_css_class (Granite.CssClass.DIM);
+        summary.add_css_class ("caption");
         text.append (summary);
 
         var count = new Gtk.SpinButton.with_range (1, 1000, 1) { value = keep_of (schedule.name), valign = CENTER };
@@ -87,17 +83,18 @@ public class Strata.ScheduleDialog : Gtk.Window {
 
         var change = new Gtk.Button.from_icon_name ("document-edit-symbolic") {
             tooltip_text = _("Change times"),
+            has_frame = false,
             valign = CENTER
         };
         change.clicked.connect (() => edit (schedule));
 
-        var box = new Gtk.Box (HORIZONTAL, 12);
-        box.append (enabled);
+        var box = new Gtk.Box (HORIZONTAL, 12) { margin_top = 6, margin_bottom = 6, margin_start = 12, margin_end = 6 };
         box.append (text);
         box.append (new Gtk.Label (_("Keep")));
         box.append (count);
         box.append (change);
-        return box;
+        box.append (enabled);
+        return new Gtk.ListBoxRow () { child = box, activatable = false };
     }
 
     private async void save (Schedule schedule) {
@@ -119,70 +116,80 @@ public class Strata.ScheduleDialog : Gtk.Window {
     }
 
     private void edit (Schedule? existing) {
-        Gtk.Widget? child;
-        while ((child = editor.get_first_child ()) != null) {
-            editor.remove (child);
-        }
-        problem.label = "";
+        var editor = new ScheduleEditor (client, schedules, existing) { transient_for = this, modal = true };
+        editor.saved.connect (() => load.begin ());
+        editor.present ();
+    }
+}
 
-        var name = new Gtk.Entry () {
-            placeholder_text = _("Name, such as Work days"),
+/* One schedule's name and times. Nothing changes until Save. */
+public class Strata.ScheduleEditor : Granite.Dialog {
+    public Client client { get; construct; }
+    public GenericArray<Schedule> schedules { get; construct; }
+    public Schedule? existing { get; construct; }
+
+    public signal void saved ();
+
+    private Gtk.Entry name_entry;
+    private Gtk.Box times;
+    private Gtk.Label problem;
+
+    public ScheduleEditor (Client client, GenericArray<Schedule> schedules, Schedule? existing) {
+        Object (client: client, schedules: schedules, existing: existing);
+    }
+
+    construct {
+        title = existing != null ? _("Edit Schedule") : _("Add Schedule");
+        set_default_size (460, -1);
+
+        name_entry = new Gtk.Entry () {
+            placeholder_text = _("Such as Work days"),
             text = existing != null ? existing.title () : "",
             sensitive = existing == null
         };
-        editor.append (name);
 
-        var times = new Gtk.Box (VERTICAL, 6);
-        editor.append (times);
+        times = new Gtk.Box (VERTICAL, 6);
         if (existing != null) {
             foreach (unowned var time in existing.times.data) {
-                times.append (time_row (times, time));
+                times.append (time_row (time));
             }
         } else {
-            times.append (time_row (times, new Time (TimeKind.DAILY, "12:00")));
+            times.append (time_row (new Time (TimeKind.DAILY, "12:00")));
         }
 
         var another = new Gtk.Button.with_label (_("Add Time")) { halign = START };
-        another.clicked.connect (() => times.append (time_row (times, new Time (TimeKind.DAILY, "12:00"))));
-        editor.append (another);
+        another.clicked.connect (() => times.append (time_row (new Time (TimeKind.DAILY, "12:00"))));
 
-        var remove = new Gtk.Button.with_label (_("Remove Schedule")) {
-            visible = existing != null,
-            hexpand = true,
-            halign = START
-        };
-        remove.add_css_class (Granite.CssClass.DESTRUCTIVE);
-        remove.clicked.connect (() => remove_schedule.begin (existing.name));
-        var cancel = new Gtk.Button.with_label (_("Cancel")) { halign = END, hexpand = existing == null };
-        cancel.clicked.connect (() => {
-            pages.visible_child_name = "list";
-            problem.label = "";
-        });
-        var done = new Gtk.Button.with_label (_("Save")) { halign = END };
-        done.add_css_class (Granite.CssClass.SUGGESTED);
-        done.clicked.connect (() => {
-            var schedule = new Schedule () {
-                name = existing != null ? existing.name : Schedule.slug (name.text, schedules),
-                enabled = existing != null ? existing.enabled : true
-            };
-            for (var row = times.get_first_child (); row != null; row = row.get_next_sibling ()) {
-                var kind = (Gtk.DropDown) row.get_first_child ();
-                var value = (Gtk.Entry) kind.get_next_sibling ();
-                schedule.times.add (new Time ((TimeKind) kind.selected, value.text.strip ()));
+        problem = new Gtk.Label ("") { wrap = true, xalign = 0, max_width_chars = 40 };
+        problem.add_css_class (Granite.CssClass.ERROR);
+
+        var box = new Gtk.Box (VERTICAL, 6) { margin_start = 12, margin_end = 12 };
+        box.append (new Granite.HeaderLabel (_("Name")));
+        box.append (name_entry);
+        box.append (new Granite.HeaderLabel (_("Times")));
+        box.append (times);
+        box.append (another);
+        box.append (problem);
+        get_content_area ().append (box);
+
+        if (existing != null) {
+            add_button (_("Remove Schedule"), Gtk.ResponseType.REJECT).add_css_class (Granite.CssClass.DESTRUCTIVE);
+        }
+        add_button (_("Cancel"), Gtk.ResponseType.CANCEL);
+        add_button (_("Save"), Gtk.ResponseType.ACCEPT).add_css_class (Granite.CssClass.SUGGESTED);
+        set_default_response (Gtk.ResponseType.ACCEPT);
+        response.connect ((id) => {
+            if (id == Gtk.ResponseType.ACCEPT) {
+                finish.begin ();
+            } else if (id == Gtk.ResponseType.REJECT) {
+                remove_schedule.begin ();
+            } else if (id == Gtk.ResponseType.CANCEL) {
+                close ();
             }
-            finish.begin (schedule);
         });
-
-        var buttons = new Gtk.Box (HORIZONTAL, 6);
-        buttons.append (remove);
-        buttons.append (cancel);
-        buttons.append (done);
-        editor.append (buttons);
-
-        pages.visible_child_name = "editor";
     }
 
-    private Gtk.Widget time_row (Gtk.Box times, Time time) {
+    private Gtk.Widget time_row (Time time) {
         // In the order of TimeKind
         var kind = new Gtk.DropDown.from_strings ({
             _("Every hour"), _("Every day at"), _("Weekdays at"), _("Mondays at"), _("Calendar"), _("Cron"),
@@ -193,7 +200,10 @@ public class Strata.ScheduleDialog : Gtk.Window {
         kind.notify["selected"].connect (() => hint (kind, value));
         hint (kind, value);
 
-        var remove = new Gtk.Button.from_icon_name ("edit-delete-symbolic") { tooltip_text = _("Remove this time") };
+        var remove = new Gtk.Button.from_icon_name ("edit-delete-symbolic") {
+            tooltip_text = _("Remove this time"),
+            has_frame = false
+        };
         var row = new Gtk.Box (HORIZONTAL, 6);
         row.append (kind);
         row.append (value);
@@ -224,7 +234,16 @@ public class Strata.ScheduleDialog : Gtk.Window {
         value.sensitive = kind.selected != TimeKind.HOURLY;
     }
 
-    private async void finish (Schedule schedule) {
+    private async void finish () {
+        var schedule = new Schedule () {
+            name = existing != null ? existing.name : Schedule.slug (name_entry.text, schedules),
+            enabled = existing != null ? existing.enabled : true
+        };
+        for (var row = times.get_first_child (); row != null; row = row.get_next_sibling ()) {
+            var kind = (Gtk.DropDown) row.get_first_child ();
+            var value = (Gtk.Entry) kind.get_next_sibling ();
+            schedule.times.add (new Time ((TimeKind) kind.selected, value.text.strip ()));
+        }
         try {
             // The computer checks every expression and says what is wrong with it
             yield client.save_schedule (schedule);
@@ -232,19 +251,18 @@ public class Strata.ScheduleDialog : Gtk.Window {
             problem.label = e.message;
             return;
         }
-        pages.visible_child_name = "list";
-        problem.label = "";
-        yield load ();
+        saved ();
+        close ();
     }
 
-    private async void remove_schedule (string name) {
+    private async void remove_schedule () {
         try {
-            yield client.remove_schedule (name);
+            yield client.remove_schedule (existing.name);
         } catch (Error e) {
             problem.label = e.message;
             return;
         }
-        pages.visible_child_name = "list";
-        yield load ();
+        saved ();
+        close ();
     }
 }

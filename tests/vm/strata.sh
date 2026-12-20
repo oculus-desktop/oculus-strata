@@ -58,9 +58,21 @@ app SetRetention su hourly 1 >/dev/null; sleep 1; "${U[@]}" rm $HOME_/docs/more;
 btrfs -q subvolume snapshot /var/home/.oculus-store/$ID/1001/$name /var/home/.oculus-store/$ID/1001/manual-20200101-000000
 chown -R 65534:65534 /var/home/.oculus-store/$ID/1001/manual-20200101-000000
 check other-owner-listed has 'report' app ListDirectory ss manual-20200101-000000 docs
+# Every snapshot is opened at once for a history, whoever its files belong to on disk
+check history has 'present' app History s docs/report
+check history-across-owners has 'since[^0-9]*1577836800' app History s docs/report
+check history-folder has 'folder' app History s docs
+check history-of-nothing has 'versions[^0-9a-z]*\[\]' app History s docs/never
+check history-outside-refused has 'Error\|Not' app History s ../etc/passwd
+check browse-folder app BrowseFolder ss "$name" docs
 "${U[@]}" rm $HOME_/docs/sub/deep
 check other-owner-restored app Restore ss manual-20200101-000000 docs/sub/deep
 check other-owner-belongs-to-user test "$(stat -c %U $HOME_/docs/sub/deep)" = spikeu
+# Files opens it through a mount that translates the owner, which takes more of the helper's rights than reading it
+check other-owner-browsed app Browse s manual-20200101-000000
+view=/run/oculus-strata/1001/manual-20200101-000000
+check other-owner-browse-readable "${U[@]}" cat $view/docs/report
+check other-owner-browse-shown-as-user test "$("${U[@]}" stat -c %U $view/docs/report)" = spikeu
 
 check delete app DeleteSnapshot s manual-20200101-000000
 check deleted test ! -e /var/home/.oculus-store/$ID/1001/manual-20200101-000000

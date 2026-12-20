@@ -66,6 +66,34 @@ class Comparing(Folders):
             helper.compare(self.fd(self.old), self.fd(self.new), "out")
 
 
+class History(Folders):
+    def snapshot(self, number, files):
+        root = self.dir / f"snap{number}"
+        root.mkdir()
+        for path, text in files.items():
+            self.write(root, path, text)
+        return {"name": f"hourly-{number}", "kind": "hourly", "time": number}, self.fd(root)
+
+    def test_snapshots_holding_the_same_thing_are_one_version(self):
+        roots = [self.snapshot(1, {}), self.snapshot(2, {"a/doc": "one"}), self.snapshot(3, {"a/doc": "one"}),
+                 self.snapshot(4, {"a/doc": "twice"}), self.snapshot(5, {})]
+        self.write(self.new, "a/doc", "one")
+        result = helper.versions(self.fd(self.new), roots, "a/doc")
+        self.assertEqual([(v["name"], v["count"], v["present"], v["current"]) for v in result["versions"]],
+                         [("hourly-5", 1, False, False), ("hourly-4", 1, True, False), ("hourly-3", 2, True, True)])
+        self.assertEqual(result["versions"][-1]["since"], 2)
+        self.assertTrue(result["current"]["present"])
+
+    def test_a_folder_changes_when_something_in_it_does(self):
+        roots = [self.snapshot(1, {"d/x": "a"}), self.snapshot(2, {"d/x": "a", "d/y": "b"})]
+        result = helper.versions(self.fd(self.new), roots, "d")
+        self.assertEqual([(v["type"], v["count"]) for v in result["versions"]], [("folder", 1), ("folder", 1)])
+        self.assertFalse(result["current"]["present"])
+
+    def test_something_never_snapshotted_has_no_versions(self):
+        self.assertEqual(helper.versions(self.fd(self.new), [self.snapshot(1, {})], "nope")["versions"], [])
+
+
 class Restoring(Folders):
     def restore(self, path):
         return helper.restore_into(self.fd(self.old), self.fd(self.new), path)
