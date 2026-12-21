@@ -7,6 +7,11 @@
 public class Strata.MainWindow : Gtk.ApplicationWindow {
     /* What Files' list and location bar look like, the same as Archives */
     private const string STYLE = """
+        /* The stylesheet draws no selection on a plain list in a sidebar */
+        list.snapshot-list > row:selected {
+            background: alpha(@accent_color, 0.3);
+        }
+
         columnview.file-list > header > button {
             border-radius: 0;
             border-right: 1px solid alpha(currentColor, 0.15);
@@ -320,6 +325,7 @@ public class Strata.MainWindow : Gtk.ApplicationWindow {
 
     private Gtk.Widget build_sidebar () {
         snapshot_list = new Gtk.ListBox ();
+        snapshot_list.add_css_class ("snapshot-list");
         snapshot_list.set_header_func (day_header);
         snapshot_list.row_selected.connect ((row) => {
             selected = row == null || status == null ? null : status.snapshots[row.get_index ()];
