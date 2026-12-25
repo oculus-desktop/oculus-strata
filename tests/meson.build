@@ -11,6 +11,7 @@ test('paths', executable('paths-test', 'PathsTest.vala', paths_source, dependenc
 test('app', executable(
     'app-test',
     'AppTest.vala',
+    'Fakes.vala',
     meson.project_source_root() / 'src' / 'Client.vala',
     meson.project_source_root() / 'src' / 'ColumnsView.vala',
     meson.project_source_root() / 'src' / 'HistoryDialog.vala',
@@ -28,3 +29,36 @@ test('app', executable(
     ],
     build_by_default: false
 ))
+
+# The main window, against the same stand-ins
+window_schemas = custom_target('window-schemas',
+    input: meson.project_source_root() / 'data' / 'com.oculusdesktop.strata.gschema.xml',
+    output: 'gschemas.compiled',
+    command: [find_program('glib-compile-schemas'), '--targetdir=@OUTDIR@', meson.project_source_root() / 'data'],
+    build_by_default: false
+)
+test('window', executable(
+    'window-test',
+    'WindowTest.vala',
+    'Fakes.vala',
+    meson.project_source_root() / 'src' / 'Client.vala',
+    meson.project_source_root() / 'src' / 'ColumnsView.vala',
+    meson.project_source_root() / 'src' / 'HistoryDialog.vala',
+    meson.project_source_root() / 'src' / 'LocationBar.vala',
+    meson.project_source_root() / 'src' / 'MainWindow.vala',
+    meson.project_source_root() / 'src' / 'ScheduleDialog.vala',
+    schedule_source,
+    paths_source,
+    dependencies: [
+        dependency('glib-2.0'),
+        dependency('gio-2.0'),
+        dependency('gobject-2.0'),
+        dependency('gtk4'),
+        dependency('granite-9'),
+        dependency('json-glib-1.0')
+    ],
+    build_by_default: false
+), depends: window_schemas, env: [
+    'GSETTINGS_SCHEMA_DIR=' + meson.current_build_dir(),
+    'GSETTINGS_BACKEND=memory'
+])

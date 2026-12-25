@@ -779,8 +779,9 @@ public class Strata.MainWindow : Gtk.ApplicationWindow {
     }
 
     private async void refresh () {
+        Status latest;
         try {
-            status = yield client.status ();
+            latest = yield client.status ();
         } catch (Error e) {
             debug ("Could not reach Strata's service: %s", e.message);
             if (status == null) {
@@ -793,7 +794,9 @@ public class Strata.MainWindow : Gtk.ApplicationWindow {
 
         var keep_name = selected != null ? selected.name : null;
         selected = null;
+        // A row's day is looked up by its position, so the rows go while the list they were made from is still here
         snapshot_list.remove_all ();
+        status = latest;
         Gtk.ListBoxRow? again = null;
         foreach (unowned var snapshot in status.snapshots.data) {
             var text = new Gtk.Box (VERTICAL, 2);
