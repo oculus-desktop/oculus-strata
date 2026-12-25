@@ -1,6 +1,13 @@
 install_data(app_id + '.desktop', install_dir: get_option('datadir') / 'applications')
 install_data(app_id + '.metainfo.xml', install_dir: get_option('datadir') / 'metainfo')
 install_data(app_id + '.gschema.xml', install_dir: get_option('datadir') / 'glib-2.0' / 'schemas')
+# Starts the app for a call to its API. Flatpak exports it.
+configure_file(
+    input: app_id + '.service.in',
+    output: app_id + '.service',
+    configuration: {'bindir': get_option('prefix') / get_option('bindir')},
+    install_dir: get_option('datadir') / 'dbus-1' / 'services'
+)
 # "File History…" in Files. Flatpak exports it; Contractor grants the app what was clicked.
 install_data(app_id + '.history.contract', install_dir: get_option('datadir') / 'contractor')
 

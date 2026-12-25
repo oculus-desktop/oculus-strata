@@ -53,7 +53,10 @@ public class FakeManager : Object {
         return "notes (kept).txt";
     }
 
-    public void create_snapshot (string comment) throws Error { record ("CreateSnapshot"); }
+    public string create_snapshot (string comment) throws Error {
+        record ("CreateSnapshot");
+        return "manual-20200101-000000";
+    }
     public void delete_snapshot (string name) throws Error { record ("DeleteSnapshot " + name); }
     public void browse_folder (string s, string f) throws Error { record ("BrowseFolder %s '%s'".printf (s, f)); }
     public void browse (string snapshot) throws Error { record ("Browse " + snapshot); }

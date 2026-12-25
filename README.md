@@ -6,6 +6,8 @@ or roll all of it back at the next restart. Snapshots are on the same disk, so t
 ## Parts
 
 - `src/`: the app (Vala, Granite). Its sandbox can reach only its own service and its own timers.
+  It also answers `com.oculusdesktop.strata.Snapshots` (create, list, restore; `src/SnapshotsApi.vala`) on its own
+  bus name, for `oculus-agent`, which the service would refuse. A call starts the app without a window.
 - `service/strata-service`: the two user services, `manager` (serves the app) and `snapshot` (run by timers).
 - `service/strata-helper`: what runs as root, only through the actions in `data/policy.ini`.
 - `data/policy.ini`: what the computer installs, and what Software shows. See `oculus-app-services`.

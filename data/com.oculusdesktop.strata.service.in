@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=com.oculusdesktop.strata
+Exec=@bindir@/com.oculusdesktop.strata --gapplication-service

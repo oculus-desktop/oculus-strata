@@ -8,9 +8,33 @@ public class Strata.Application : Gtk.Application {
         Object (application_id: "com.oculusdesktop.strata", flags: ApplicationFlags.DEFAULT_FLAGS);
     }
 
+    private uint snapshots_api;
+
+    /* What programs outside the sandbox may ask for (see SnapshotsApi). Calling it starts the app without a window. */
+    protected override bool dbus_register (DBusConnection connection, string object_path) throws Error {
+        base.dbus_register (connection, object_path);
+        var api = new SnapshotsApi (new Client ());
+        api.started.connect (hold);
+        api.finished.connect (release);
+        snapshots_api = connection.register_object (SnapshotsApi.PATH, api);
+        return true;
+    }
+
+    protected override void dbus_unregister (DBusConnection connection, string object_path) {
+        if (snapshots_api != 0) {
+            connection.unregister_object (snapshots_api);
+            snapshots_api = 0;
+        }
+        base.dbus_unregister (connection, object_path);
+    }
+
     protected override void startup () {
         base.startup ();
         Granite.init ();
+        // Stays a while after a call, for the next one
+        if (ApplicationFlags.IS_SERVICE in flags) {
+            inactivity_timeout = 10000;
+        }
 
         var quit = new SimpleAction ("quit", null);
         quit.activate.connect (() => this.quit ());

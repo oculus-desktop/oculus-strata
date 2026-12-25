@@ -1,7 +1,7 @@
 schedule_source = files('Schedule.vala')
 paths_source = files('Paths.vala')
 
-executable(
+strata = executable(
     app_id,
     'Application.vala',
     'Client.vala',
@@ -9,6 +9,7 @@ executable(
     'HistoryDialog.vala',
     'LocationBar.vala',
     'MainWindow.vala',
+    'SnapshotsApi.vala',
     'ScheduleDialog.vala',
     schedule_source,
     paths_source,

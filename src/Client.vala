@@ -159,8 +159,14 @@ namespace Strata {
             return status;
         }
 
+        /* The manager's own answer, as it is */
+        public async string list_json (string snapshot, string folder) throws Error {
+            var reply = yield call ("ListDirectory", new Variant ("(ss)", snapshot, folder));
+            return reply.get_child_value (0).get_string ();
+        }
+
         public async GenericArray<Entry> list (string snapshot, string folder) throws Error {
-            var array = parse (yield call ("ListDirectory", new Variant ("(ss)", snapshot, folder))).get_array ();
+            var array = Json.from_string (yield list_json (snapshot, folder)).get_array ();
             var entries = new GenericArray<Entry> ();
             foreach (var node in array.get_elements ()) {
                 var item = node.get_object ();
@@ -174,8 +180,10 @@ namespace Strata {
             return entries;
         }
 
-        public async void create () throws Error {
-            yield call ("CreateSnapshot", new Variant ("(s)", ""));
+        /* The new snapshot's name */
+        public async string create (string comment = "") throws Error {
+            var reply = yield call ("CreateSnapshot", new Variant ("(s)", comment));
+            return reply.get_child_value (0).get_string ();
         }
 
         public async void remove (string snapshot) throws Error {
