@@ -204,10 +204,14 @@ static TestDBus test_bus;
 static void start_services () {
     // A private bus hides the display, so that is put back
     var display = Environment.get_variable ("DISPLAY");
+    var wayland = Environment.get_variable ("WAYLAND_DISPLAY");
     test_bus = new TestDBus (TestDBusFlags.NONE);
     test_bus.up ();
     if (display != null) {
         Environment.set_variable ("DISPLAY", display, true);
+    }
+    if (wayland != null) {
+        Environment.set_variable ("WAYLAND_DISPLAY", wayland, true);
     }
     manager = new FakeManager ();
     timers = new FakeSchedules ();

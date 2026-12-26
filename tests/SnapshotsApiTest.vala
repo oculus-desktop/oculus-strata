@@ -109,22 +109,37 @@ static string api (string method, Variant arguments, string name) throws Error {
     return reply.get_child_value (0).get_string ();
 }
 
-// An API object exported by this process, under its own connection's name
-static uint export (out string name) throws Error {
-    var bus = Bus.get_sync (BusType.SESSION);
-    var object = new Strata.SnapshotsApi (new Strata.Client ());
-    started = 0;
-    finished = 0;
-    object.started.connect (() => started++);
-    object.finished.connect (() => finished++);
-    name = bus.unique_name;
-    return bus.register_object (Strata.SnapshotsApi.PATH, object);
+// An API object exported by this process, under its own connection's name, for the case that is running
+static uint exported;
+static string name;
+
+static void set_up (void* fixture) {
+    try {
+        var bus = Bus.get_sync (BusType.SESSION);
+        var object = new Strata.SnapshotsApi (new Strata.Client ());
+        started = 0;
+        finished = 0;
+        object.started.connect (() => started++);
+        object.finished.connect (() => finished++);
+        name = bus.unique_name;
+        exported = bus.register_object (Strata.SnapshotsApi.PATH, object);
+    } catch (Error e) {
+        error (e.message);
+    }
+}
+
+static void tear_down (void* fixture) {
+    manager.methods.refuse = "";
+    while (manager.methods.calls.try_pop () != null) {}
+    try {
+        assert_true (Bus.get_sync (BusType.SESSION).unregister_object (exported));
+    } catch (Error e) {
+        error (e.message);
+    }
 }
 
 static void forwards () {
     try {
-        string name;
-        var id = export (out name);
         assert_cmpstr (api ("CreateSnapshot", new Variant ("(s)", "Before a session"), name), GLib.CompareOperator.EQ,
                        "manual-1");
         assert_cmpstr (manager.methods.calls.pop (), GLib.CompareOperator.EQ, "CreateSnapshot 'Before a session'");
@@ -136,7 +151,6 @@ static void forwards () {
         assert_cmpstr (manager.methods.calls.pop (), GLib.CompareOperator.EQ, "ListDirectory 'manual-1' ''");
         assert_cmpint (started, GLib.CompareOperator.EQ, 3);
         assert_cmpint (finished, GLib.CompareOperator.EQ, 3);
-        Bus.get_sync (BusType.SESSION).unregister_object (id);
     } catch (Error e) {
         error (e.message);
     }
@@ -144,8 +158,6 @@ static void forwards () {
 
 static void passes_errors_on () {
     try {
-        string name;
-        var id = export (out name);
         manager.methods.refuse = "Not done: this needs your password";
         string[] methods = { "CreateSnapshot", "Restore", "ListDirectory" };
         foreach (unowned var method in methods) {
@@ -162,8 +174,6 @@ static void passes_errors_on () {
         // Released after a failed call too
         assert_cmpint (started, GLib.CompareOperator.EQ, 3);
         assert_cmpint (finished, GLib.CompareOperator.EQ, 3);
-        manager.methods.refuse = "";
-        Bus.get_sync (BusType.SESSION).unregister_object (id);
     } catch (Error e) {
         error (e.message);
     }
@@ -171,8 +181,6 @@ static void passes_errors_on () {
 
 static void offers_nothing_else () {
     try {
-        string name;
-        var id = export (out name);
         var reply = call (name, Strata.SnapshotsApi.PATH, "org.freedesktop.DBus.Introspectable", "Introspect", null);
         var node = new DBusNodeInfo.for_xml (reply.get_child_value (0).get_string ());
         var iface = node.lookup_interface (API);
@@ -184,7 +192,6 @@ static void offers_nothing_else () {
         assert_cmpuint (iface.signals.length, GLib.CompareOperator.EQ, 0);
         assert_null (iface.lookup_method ("DeleteSnapshot"));
         assert_null (iface.lookup_method ("ScheduleRollback"));
-        Bus.get_sync (BusType.SESSION).unregister_object (id);
     } catch (Error e) {
         error (e.message);
     }
@@ -253,9 +260,11 @@ public static int main (string[] args) {
     }
     manager = new FakeManager (dbus.get_bus_address ());
 
-    Test.add_func ("/api/forwards", forwards);
-    Test.add_func ("/api/errors", passes_errors_on);
-    Test.add_func ("/api/nothing-else", offers_nothing_else);
+    var suite = new TestSuite ("api");
+    suite.add (new TestCase ("forwards", set_up, (fixture) => forwards (), tear_down));
+    suite.add (new TestCase ("errors", set_up, (fixture) => passes_errors_on (), tear_down));
+    suite.add (new TestCase ("nothing-else", set_up, (fixture) => offers_nothing_else (), tear_down));
+    TestSuite.get_root ().add_suite ((owned) suite);
     Test.add_func ("/api/starts-for-a-call", starts_for_a_call);
     var status = Test.run ();
 
